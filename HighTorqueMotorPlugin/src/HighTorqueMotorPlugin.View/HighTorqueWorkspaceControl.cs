@@ -4,6 +4,7 @@ using Avalonia.Controls;
 using Avalonia.Input;
 using Avalonia.Layout;
 using Avalonia.Media;
+using Avalonia.Platform.Storage;
 using Avalonia.Threading;
 using DmCanStudio.Contracts;
 using HighTorqueMotorPlugin.Protocol;
@@ -12,13 +13,13 @@ using HighTorqueMotorPlugin.Services;
 namespace HighTorqueMotorPlugin.View;
 
 /// <summary>
-/// Native Avalonia desktop workspace for HighTorque Motor Debug (v1.1.3).
+/// Native Avalonia desktop workspace for HighTorque Motor Debug (v1.1.4).
 /// Features live Chinese/English switching, hierarchical conf/tel TreeViews with on-demand polling,
 /// inline config editing, embedded host time-series chart, in-place overview rendering, and console.
 /// </summary>
 public sealed class HighTorqueWorkspaceControl : UserControl
 {
-    private const string PluginVersion = "1.1.3";
+    private const string PluginVersion = "1.1.4";
 
     private sealed record ChoiceItem(string Value, string Label)
     {
@@ -39,6 +40,7 @@ public sealed class HighTorqueWorkspaceControl : UserControl
     private MotorTreeNode? _lastBuiltConfRoot;
     private string _confSearchFilter = string.Empty;
     private bool _lastHexDisplay;
+    private string _lastSyncedPosText = "0";
 
     // Header controls
     private readonly TextBlock _langLabel = new() { VerticalAlignment = VerticalAlignment.Center, FontSize = 12 };
@@ -84,6 +86,8 @@ public sealed class HighTorqueWorkspaceControl : UserControl
     private readonly Button _confLoadBtn = new() { Padding = new Thickness(7, 3), FontSize = 12 };
     private readonly Button _confRefreshBtn = new() { Padding = new Thickness(7, 3), FontSize = 12 };
     private readonly Button _confSaveBtn = new() { Padding = new Thickness(7, 3), FontSize = 12 };
+    private readonly Button _confExportBtn = new() { Padding = new Thickness(7, 3), FontSize = 12 };
+    private readonly Button _confImportBtn = new() { Padding = new Thickness(7, 3), FontSize = 12 };
     private readonly TextBox _confSearchBox = new() { MinWidth = 120, FontSize = 12 };
     private readonly TextBlock _confTreeHint = new() { FontSize = 11, Opacity = 0.75, TextWrapping = TextWrapping.Wrap };
 
@@ -136,6 +140,18 @@ public sealed class HighTorqueWorkspaceControl : UserControl
     private readonly TextBox _vqBox = new() { Width = 88, Text = "0" };
     private readonly TextBox _cdBox = new() { Width = 88, Text = "0" };
     private readonly TextBox _cqBox = new() { Width = 88, Text = "0" };
+    private StackPanel _posField = null!;
+    private StackPanel _velField = null!;
+    private StackPanel _tqeField = null!;
+    private StackPanel _accField = null!;
+    private StackPanel _kpField = null!;
+    private StackPanel _kdField = null!;
+    private StackPanel _vdField = null!;
+    private StackPanel _vqField = null!;
+    private StackPanel _cdField = null!;
+    private StackPanel _cqField = null!;
+    private readonly TextBlock _noParamsHint = new() { FontSize = 12, Opacity = 0.7, VerticalAlignment = VerticalAlignment.Center, IsVisible = false };
+    private readonly Button _readCurrentPosBtn = new() { Padding = new Thickness(7, 3), FontSize = 12 };
     private readonly Button _sendOnceBtn = new();
     private readonly Button _startPerBtn = new();
     private readonly Button _stopPerBtn = new();
@@ -166,10 +182,26 @@ public sealed class HighTorqueWorkspaceControl : UserControl
     private readonly TextBox _timedReturnBox = new() { Width = 96, Text = "0" };
     private readonly Button _timedReturnBtn = new();
     private readonly TextBlock _calSectionTitle = new() { FontWeight = FontWeight.SemiBold };
+    private readonly Button _calFullBtn = new() { FontWeight = FontWeight.SemiBold };
     private readonly Button _calEncBtn = new();
     private readonly Button _calResBtn = new();
     private readonly Button _calIndBtn = new();
     private readonly Button _calKvBtn = new();
+    private readonly Button _calCancelBtn = new()
+    {
+        Background = new SolidColorBrush(Color.Parse("#C62828")),
+        Foreground = Brushes.White,
+        IsEnabled = false
+    };
+    private readonly Border _calStatusBorder = new()
+    {
+        Padding = new Thickness(8, 6),
+        CornerRadius = new CornerRadius(4),
+        BorderThickness = new Thickness(1),
+        IsVisible = false
+    };
+    private readonly TextBlock _calStatusText = new() { FontSize = 12, TextWrapping = TextWrapping.Wrap };
+    private readonly ProgressBar _calProgressBar = new() { Minimum = 0, Maximum = 100, Height = 8, Value = 0 };
     private readonly TextBlock _sysHintText = new() { Opacity = 0.7, FontSize = 11, TextWrapping = TextWrapping.Wrap };
 
     // Console dock
@@ -250,6 +282,8 @@ public sealed class HighTorqueWorkspaceControl : UserControl
         _confLoadBtn.Content = T("Load Tree", "加载配置树");
         _confRefreshBtn.Content = T("Refresh", "刷新");
         _confSaveBtn.Content = T("Save Flash", "存Flash");
+        _confExportBtn.Content = T("Export JSON", "导出JSON");
+        _confImportBtn.Content = T("Import JSON", "导入JSON");
         _confSearchBox.PlaceholderText = T("Filter config path...", "筛选配置路径...");
         _confTreeHint.Text = T(
             "Double-click a leaf to edit inline (bool dropdown / Enter to write, Esc to cancel).",
@@ -276,6 +310,8 @@ public sealed class HighTorqueWorkspaceControl : UserControl
         _vqLabel.Text = T("Vq (V)", "Q轴电压 Vq(V)");
         _cdLabel.Text = T("Id (A)", "D轴电流 Id(A)");
         _cqLabel.Text = T("Iq (A)", "Q轴电流 Iq(A)");
+        _readCurrentPosBtn.Content = T("Read Pos", "读取当前位置");
+        _noParamsHint.Text = T("No target parameters required for Stop / Brake mode.", "停止 / 刹车模式无需输入目标数值。");
         _sendOnceBtn.Content = T("Send Once", "单次发送");
         _startPerBtn.Content = T("Start Periodic", "启动周期发送");
         _stopPerBtn.Content = T("Stop Periodic", "停止周期发送");
@@ -298,10 +334,12 @@ public sealed class HighTorqueWorkspaceControl : UserControl
         _timedReturnLabel.Text = T("Timed Return (µs, 0=off)", "周期上报(µs, 0=关)");
         _timedReturnBtn.Content = T("Set Timed Return", "设置周期上报");
         _calSectionTitle.Text = T("Motor Calibration (ensure unloaded & safe power supply)", "电机校准（请先确保空载与安全供电）");
+        _calFullBtn.Content = T("Full Calibration (R+L+Enc+Save)", "一键完整校准 (电阻+电感+编码器+保存)");
         _calEncBtn.Content = T("Calib Input Encoder", "输入端编码器校准");
         _calResBtn.Content = T("Measure Resistance", "测绕线电阻");
         _calIndBtn.Content = T("Measure Inductance", "测绕线电感");
         _calKvBtn.Content = T("Measure KV", "测电机 KV");
+        _calCancelBtn.Content = T("Cancel Calib", "取消校准");
         _sysHintText.Text = T(
             "Note: Bootloader flashing is intentionally omitted for motor safety.",
             "提示：为保障电机硬件安全，本插件未开放 Bootloader 刷写。");
@@ -402,6 +440,7 @@ public sealed class HighTorqueWorkspaceControl : UserControl
         // Force tree context menus & badges to rebuild in new language
         _lastBuiltTelRoot = null;
         _lastBuiltConfRoot = null;
+        _motorListBox.ContextMenu = BuildMotorListContextMenu();
     }
 
     private Control BuildLayout(IDesktopWorkspaceCharts charts)
@@ -553,10 +592,14 @@ public sealed class HighTorqueWorkspaceControl : UserControl
         _confLoadBtn.Margin = new Thickness(0, 0, 4, 4);
         _confRefreshBtn.Margin = new Thickness(0, 0, 4, 4);
         _confSaveBtn.Margin = new Thickness(0, 0, 4, 4);
+        _confExportBtn.Margin = new Thickness(0, 0, 4, 4);
+        _confImportBtn.Margin = new Thickness(0, 0, 4, 4);
         _confSearchBox.Margin = new Thickness(0, 0, 4, 4);
         bar.Children.Add(_confLoadBtn);
         bar.Children.Add(_confRefreshBtn);
         bar.Children.Add(_confSaveBtn);
+        bar.Children.Add(_confExportBtn);
+        bar.Children.Add(_confImportBtn);
         bar.Children.Add(_confSearchBox);
 
         var topStack = new StackPanel { Spacing = 2, Margin = new Thickness(0, 0, 0, 4) };
@@ -666,22 +709,25 @@ public sealed class HighTorqueWorkspaceControl : UserControl
         stack.Children.Add(modeBar);
 
         var paramsWrap = new WrapPanel { Orientation = Orientation.Horizontal };
-        void AddParam(TextBlock label, TextBox box)
+        StackPanel AddParam(TextBlock label, TextBox box, Control? extra = null)
         {
             var p = MakeLabeled(label, box);
+            if (extra is not null) p.Children.Add(extra);
             p.Margin = new Thickness(0, 0, 8, 6);
             paramsWrap.Children.Add(p);
+            return p;
         }
-        AddParam(_posLabel, _posBox);
-        AddParam(_velLabel, _velBox);
-        AddParam(_tqeLabel, _tqeBox);
-        AddParam(_accLabel, _accBox);
-        AddParam(_kpLabel, _kpBox);
-        AddParam(_kdLabel, _kdBox);
-        AddParam(_vdLabel, _vdBox);
-        AddParam(_vqLabel, _vqBox);
-        AddParam(_cdLabel, _cdBox);
-        AddParam(_cqLabel, _cqBox);
+        _posField = AddParam(_posLabel, _posBox, _readCurrentPosBtn);
+        _velField = AddParam(_velLabel, _velBox);
+        _tqeField = AddParam(_tqeLabel, _tqeBox);
+        _accField = AddParam(_accLabel, _accBox);
+        _kpField = AddParam(_kpLabel, _kpBox);
+        _kdField = AddParam(_kdLabel, _kdBox);
+        _vdField = AddParam(_vdLabel, _vdBox);
+        _vqField = AddParam(_vqLabel, _vqBox);
+        _cdField = AddParam(_cdLabel, _cdBox);
+        _cqField = AddParam(_cqLabel, _cqBox);
+        paramsWrap.Children.Add(_noParamsHint);
         stack.Children.Add(paramsWrap);
 
         var actionBar = new WrapPanel { Orientation = Orientation.Horizontal };
@@ -753,12 +799,21 @@ public sealed class HighTorqueWorkspaceControl : UserControl
 
         var calWrap = new WrapPanel { Orientation = Orientation.Horizontal };
         void AddCal(Button b) { b.Margin = new Thickness(0, 0, 6, 4); calWrap.Children.Add(b); }
+        AddCal(_calFullBtn);
         AddCal(_calEncBtn);
         AddCal(_calResBtn);
         AddCal(_calIndBtn);
         AddCal(_calKvBtn);
+        AddCal(_calCancelBtn);
         stack.Children.Add(_calSectionTitle);
         stack.Children.Add(calWrap);
+
+        var calStatusStack = new StackPanel { Spacing = 4 };
+        calStatusStack.Children.Add(_calStatusText);
+        calStatusStack.Children.Add(_calProgressBar);
+        _calStatusBorder.Child = calStatusStack;
+        stack.Children.Add(_calStatusBorder);
+
         stack.Children.Add(_sysHintText);
 
         scroll.Content = stack;
@@ -813,11 +868,14 @@ public sealed class HighTorqueWorkspaceControl : UserControl
         _confLoadBtn.Click += (_, _) => RunAction("conf_load");
         _confRefreshBtn.Click += (_, _) => RunAction("conf_refresh");
         _confSaveBtn.Click += (_, _) => RunAction("sys_config_write");
+        _confExportBtn.Click += async (_, _) => await ExportConfigJsonAsync();
+        _confImportBtn.Click += async (_, _) => await ImportConfigJsonAsync();
 
         _trendApplyBtn.Click += (_, _) => RunAction("trend_apply_window", new() { ["trend_window"] = _trendWindowBox.Text ?? "10" });
         _trendPauseBtn.Click += (_, _) => RunAction("trend_toggle_pause");
         _trendClearBtn.Click += (_, _) => RunAction("trend_clear");
 
+        _readCurrentPosBtn.Click += (_, _) => RunAction("read_current_pos");
         _sendOnceBtn.Click += (_, _) => RunAction("send_once", CollectControlFields());
         _startPerBtn.Click += (_, _) => RunAction("start_periodic", CollectControlFields());
         _stopPerBtn.Click += (_, _) => RunAction("stop_periodic");
@@ -833,10 +891,12 @@ public sealed class HighTorqueWorkspaceControl : UserControl
         _sysResetBtn.Click += (_, _) => RunAction("sys_reset");
         _changeIdBtn.Click += (_, _) => RunAction("sys_id_set", new() { ["new_motor_id"] = _newIdBox.Text ?? "2" });
         _timedReturnBtn.Click += (_, _) => RunAction("sys_timed_return", new() { ["timed_return_us"] = _timedReturnBox.Text ?? "0" });
+        _calFullBtn.Click += (_, _) => RunAction("cal_full");
         _calEncBtn.Click += (_, _) => RunAction("cal_enc_in");
         _calResBtn.Click += (_, _) => RunAction("cal_res");
         _calIndBtn.Click += (_, _) => RunAction("cal_ind");
         _calKvBtn.Click += (_, _) => RunAction("cal_kv");
+        _calCancelBtn.Click += (_, _) => RunAction("cal_cancel");
 
         _consoleExecBtn.Click += (_, _) => ExecuteConsoleInput();
         _consoleHelpBtn.Click += (_, _) => RunAction("console_help");
@@ -998,6 +1058,7 @@ public sealed class HighTorqueWorkspaceControl : UserControl
                 SyncNotice(snap);
                 SyncConsole(snap);
                 SyncSeriesCheckboxes(snap);
+                SyncCalibration(snap);
             }
 
             var selectedMotor = snap.Motors.FirstOrDefault(m => m.MotorId == snap.SelectedMotorId);
@@ -1032,6 +1093,14 @@ public sealed class HighTorqueWorkspaceControl : UserControl
         SelectChoice(_ctrlModeCombo, _ctrlModeChoices, s.ControlMode.ToString());
         SelectChoice(_queryTypeCombo, _queryTypeChoices, s.QueryType.ToString());
         SelectChoice(_overviewPollHzCombo, _pollHzChoices, s.PollHzText);
+        UpdateControlFieldVisibility(s.ControlMode);
+
+        if (!string.Equals(s.PosText, _lastSyncedPosText, StringComparison.Ordinal))
+        {
+            _lastSyncedPosText = s.PosText;
+            if (!_posBox.IsFocused)
+                _posBox.Text = s.PosText;
+        }
 
         _telAutoPollBtn.Content = s.TelCoordinatorEnabled
             ? L("Auto Poll: ON", "按需轮询: 开")
@@ -1093,6 +1162,122 @@ public sealed class HighTorqueWorkspaceControl : UserControl
         _noticeBanner.Background = s.Notice.IsError
             ? new SolidColorBrush(Color.FromArgb(45, 220, 50, 50))
             : new SolidColorBrush(Color.FromArgb(35, 46, 160, 67));
+    }
+
+    private void UpdateControlFieldVisibility(MotorMode mode)
+    {
+        var showPos = mode is MotorMode.Pos or MotorMode.PosVelTqe or MotorMode.PosVelAcc or MotorMode.PosVelTqeKpKd;
+        var showVel = mode is MotorMode.Vel or MotorMode.VelAcc or MotorMode.PosVelTqe or MotorMode.PosVelAcc or MotorMode.PosVelTqeKpKd;
+        var showTqe = mode is MotorMode.Tqe or MotorMode.PosVelTqe or MotorMode.PosVelTqeKpKd;
+        var showAcc = mode is MotorMode.VelAcc or MotorMode.PosVelAcc;
+        var showKpKd = mode is MotorMode.PosVelTqeKpKd;
+        var showVolt = mode is MotorMode.Volt;
+        var showCur = mode is MotorMode.Cur;
+
+        _posField.IsVisible = showPos;
+        _velField.IsVisible = showVel;
+        _tqeField.IsVisible = showTqe;
+        _accField.IsVisible = showAcc;
+        _kpField.IsVisible = showKpKd;
+        _kdField.IsVisible = showKpKd;
+        _vdField.IsVisible = showVolt;
+        _vqField.IsVisible = showVolt;
+        _cdField.IsVisible = showCur;
+        _cqField.IsVisible = showCur;
+        _noParamsHint.IsVisible = !(showPos || showVel || showTqe || showAcc || showKpKd || showVolt || showCur);
+    }
+
+    private void SyncCalibration(UiSnapshot s)
+    {
+        var cal = s.Calibration ?? CalibrationStateSnapshot.Idle;
+        var busy = cal.IsRunning;
+        _calFullBtn.IsEnabled = !busy;
+        _calEncBtn.IsEnabled = !busy;
+        _calResBtn.IsEnabled = !busy;
+        _calIndBtn.IsEnabled = !busy;
+        _calKvBtn.IsEnabled = !busy;
+        _calCancelBtn.IsEnabled = busy;
+
+        if (cal.Phase == CalibrationPhase.Idle)
+        {
+            _calStatusBorder.IsVisible = false;
+            return;
+        }
+
+        _calStatusBorder.IsVisible = true;
+        _calProgressBar.Value = Math.Clamp((double)cal.Progress, 0, 100);
+        _calStatusText.Text = PluginText.Resolve(cal.Message, s.Language);
+
+        var (bg, border) = cal.Phase switch
+        {
+            CalibrationPhase.Completed => (Color.FromArgb(30, 46, 160, 67), Color.FromArgb(140, 46, 160, 67)),
+            CalibrationPhase.Faulted or CalibrationPhase.TimedOut => (Color.FromArgb(35, 220, 50, 50), Color.FromArgb(150, 220, 50, 50)),
+            CalibrationPhase.Cancelled => (Color.FromArgb(30, 210, 140, 30), Color.FromArgb(140, 210, 140, 30)),
+            _ => (Color.FromArgb(30, 46, 155, 255), Color.FromArgb(140, 46, 155, 255))
+        };
+        _calStatusBorder.Background = new SolidColorBrush(bg);
+        _calStatusBorder.BorderBrush = new SolidColorBrush(border);
+    }
+
+    private ContextMenu BuildMotorListContextMenu()
+    {
+        var menu = new ContextMenu();
+        void AddItem(string en, string zh, string actionId)
+        {
+            var mi = new MenuItem { Header = L(en, zh) };
+            mi.Click += (_, _) =>
+            {
+                var idx = _motorListBox.SelectedIndex;
+                if (idx < 0 || idx >= _cachedMotors.Count) return;
+                var mid = _cachedMotors[idx].MotorId.ToString(CultureInfo.InvariantCulture);
+                RunAction(actionId, new() { ["motor_id"] = mid });
+            };
+            menu.Items.Add(mi);
+        }
+
+        AddItem("Query Info", "查询电机信息", "query_info");
+        AddItem("Stop Motor", "停止电机 (Stop)", "motor_stop");
+        AddItem("Brake Motor", "刹车制动 (Brake)", "motor_brake");
+        menu.Items.Add(new Separator());
+        AddItem("Re-Zero Position", "重设零点 (Re-Zero)", "sys_pos_reset");
+        AddItem("Save Config to Flash", "保存配置到 Flash", "sys_config_write");
+        AddItem("Soft Reset", "软重启 (Reset)", "sys_reset");
+        AddItem("Full Calibration (R+L+Enc+Save)", "一键完整校准", "cal_full");
+        menu.Items.Add(new Separator());
+        AddItem("Remove from List", "从列表移除", "remove_motor");
+        return menu;
+    }
+
+    private async Task ExportConfigJsonAsync()
+    {
+        var sp = TopLevel.GetTopLevel(this)?.StorageProvider;
+        if (sp is null) return;
+        var snap = _ext.BuildUiSnapshot();
+        var file = await sp.SaveFilePickerAsync(new FilePickerSaveOptions
+        {
+            Title = L("Export Motor Config JSON", "导出电机参数 JSON"),
+            SuggestedFileName = $"motor_{snap.SelectedMotorId}_config.json",
+            DefaultExtension = "json",
+            FileTypeChoices = [new FilePickerFileType("JSON") { Patterns = ["*.json"] }]
+        });
+        var localPath = file?.TryGetLocalPath();
+        if (!string.IsNullOrEmpty(localPath))
+            RunAction("conf_export_json", new() { ["path"] = localPath });
+    }
+
+    private async Task ImportConfigJsonAsync()
+    {
+        var sp = TopLevel.GetTopLevel(this)?.StorageProvider;
+        if (sp is null) return;
+        var files = await sp.OpenFilePickerAsync(new FilePickerOpenOptions
+        {
+            Title = L("Import & Write Motor Config JSON", "导入并回写电机参数 JSON"),
+            AllowMultiple = false,
+            FileTypeFilter = [new FilePickerFileType("JSON") { Patterns = ["*.json"] }]
+        });
+        var localPath = files.FirstOrDefault()?.TryGetLocalPath();
+        if (!string.IsNullOrEmpty(localPath))
+            RunAction("conf_import_json", new() { ["path"] = localPath });
     }
 
     private void SyncKpiSummary(UiSnapshot s, MotorStateSnapshot? m)

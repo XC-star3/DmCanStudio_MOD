@@ -85,6 +85,10 @@ public sealed class HighTorqueBusService : IAsyncDisposable
     private volatile bool _trendsPaused;
     private int _pollCursor;
 
+    private readonly object _calLock = new();
+    private CancellationTokenSource? _calCts;
+    private CalibrationStateSnapshot _calibrationState = CalibrationStateSnapshot.Idle;
+
     public HighTorqueBusService(
         IExtensionContext context,
         Func<PluginSettingsModel> getSettings,
@@ -121,6 +125,16 @@ public sealed class HighTorqueBusService : IAsyncDisposable
     public bool IsPolling => _isPolling;
     public bool IsPeriodicControlActive => _isPeriodicControlActive;
     public bool TrendsPaused { get => _trendsPaused; set => _trendsPaused = value; }
+
+    public CalibrationStateSnapshot CalibrationState
+    {
+        get { lock (_calLock) return _calibrationState; }
+    }
+
+    public bool IsCalibrating
+    {
+        get { lock (_calLock) return _calibrationState.IsRunning; }
+    }
 
     public bool IsSerialConnected
     {
@@ -188,6 +202,7 @@ public sealed class HighTorqueBusService : IAsyncDisposable
     {
         _isPolling = false;
         _isPeriodicControlActive = false;
+        CancelCalibrationInternal();
 
         await _telemetryCoordinator.StopAsync().ConfigureAwait(false);
 
@@ -776,6 +791,7 @@ public sealed class HighTorqueBusService : IAsyncDisposable
     {
         _isPolling = false;
         _isPeriodicControlActive = false;
+        CancelCalibrationInternal();
 
         try { await StopPeriodicAsync(ct).ConfigureAwait(false); }
         catch { /* continue sending STOP frames */ }
@@ -1292,6 +1308,208 @@ public sealed class HighTorqueBusService : IAsyncDisposable
         var (serial, host, useFd, useBrs, dt) = ResolveTxProfile();
         var frame = HighTorqueProtocol.BuildCalibrationFrame(motorId, mode, dt, useFd, useBrs);
         await SendFrameAsync(serial, host, frame, ct).ConfigureAwait(false);
+    }
+
+    public async Task<float?> QueryPositionTurnsAsync(byte motorId, int timeoutMs, CancellationToken ct)
+    {
+        var beforeCount = GetMotorSnapshot(motorId)?.RxFrameCount ?? 0;
+        await QueryStateOnceAsync(motorId, MotorQuery.FaultPosVelTqe, ct).ConfigureAwait(false);
+
+        var deadline = DateTimeOffset.UtcNow + TimeSpan.FromMilliseconds(Math.Clamp(timeoutMs, 50, 2000));
+        while (DateTimeOffset.UtcNow < deadline)
+        {
+            ct.ThrowIfCancellationRequested();
+            var snap = GetMotorSnapshot(motorId);
+            if (snap is not null && snap.RxFrameCount > beforeCount && snap.PositionTurns.HasValue)
+                return snap.PositionTurns.Value;
+            await Task.Delay(25, ct).ConfigureAwait(false);
+        }
+
+        return GetMotorSnapshot(motorId)?.PositionTurns;
+    }
+
+    public void CancelCalibration()
+    {
+        CancelCalibrationInternal();
+    }
+
+    private void CancelCalibrationInternal()
+    {
+        CancellationTokenSource? cts;
+        lock (_calLock) cts = _calCts;
+        try { cts?.Cancel(); } catch { }
+    }
+
+    private void SetCalibrationState(CalibrationStateSnapshot snapshot)
+    {
+        lock (_calLock) _calibrationState = snapshot;
+        _onChannelsChanged?.Invoke();
+    }
+
+    public async Task<CalibrationStateSnapshot> RunCalibrationSequenceAsync(
+        byte motorId,
+        IReadOnlyList<MotorMode> steps,
+        bool saveToFlash,
+        CancellationToken ct)
+    {
+        if (steps is null || steps.Count == 0)
+            throw new ArgumentException("At least one calibration step is required.", nameof(steps));
+
+        CancellationTokenSource linkedCts;
+        CancellationTokenSource localCts;
+        lock (_calLock)
+        {
+            if (_calibrationState.IsRunning)
+                throw new LocalizedPluginException(
+                    "A calibration sequence is already running. Cancel it first.",
+                    "当前已有校准流程正在运行，请先取消或等待完成。");
+            localCts = new CancellationTokenSource();
+            _calCts = localCts;
+            linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct, localCts.Token);
+            _calibrationState = new CalibrationStateSnapshot(
+                IsRunning: true,
+                MotorId: motorId,
+                ActiveMode: steps[0],
+                Phase: CalibrationPhase.Preparing,
+                Progress: 0,
+                FaultCode: null,
+                StepIndex: 1,
+                TotalSteps: steps.Count,
+                Message: new($"Preparing calibration for Motor #{motorId}...", $"正在准备电机 #{motorId} 校准..."));
+        }
+        _onChannelsChanged?.Invoke();
+
+        var calToken = linkedCts.Token;
+        _isPolling = false;
+        _isPeriodicControlActive = false;
+
+        try
+        {
+            try { await StopPeriodicAsync(calToken).ConfigureAwait(false); } catch { }
+            await StopMotorAsync(motorId, calToken).ConfigureAwait(false);
+            await Task.Delay(150, calToken).ConfigureAwait(false);
+
+            for (var i = 0; i < steps.Count; i++)
+            {
+                var step = steps[i];
+                var stepIdx = i + 1;
+                var stepLabel = MotorErrorInfo.DescribeMode((byte)step);
+                var tracker = new CalibrationStepTracker(step);
+
+                SetCalibrationState(new CalibrationStateSnapshot(
+                    true, motorId, step, CalibrationPhase.Running, 0, null, stepIdx, steps.Count,
+                    new($"Step {stepIdx}/{steps.Count}: {stepLabel.English} (0%)", $"步骤 {stepIdx}/{steps.Count}：{stepLabel.Chinese} (0%)")));
+
+                var (serial, host, useFd, useBrs, dt) = ResolveTxProfile();
+                var startFrame = HighTorqueProtocol.BuildCalibrationFrame(motorId, step, dt, useFd, useBrs);
+                await SendFrameAsync(serial, host, startFrame, calToken).ConfigureAwait(false);
+
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                while (true)
+                {
+                    await Task.Delay(150, calToken).ConfigureAwait(false);
+
+                    var (s2, h2, fd2, brs2, dt2) = ResolveTxProfile();
+                    var queryFrame = HighTorqueProtocol.BuildQueryFrame(motorId, MotorQuery.ModeFaultNum, dt2, fd2, brs2);
+                    await SendFrameAsync(s2, h2, queryFrame, calToken).ConfigureAwait(false);
+                    await Task.Delay(40, calToken).ConfigureAwait(false);
+
+                    var snap = GetMotorSnapshot(motorId);
+                    var outcome = tracker.Observe(snap?.Mode, snap?.FaultCode, snap?.CalibrationProgress, sw.Elapsed);
+
+                    if (outcome == CalibrationStepOutcome.Running || outcome == CalibrationStepOutcome.Pending)
+                    {
+                        SetCalibrationState(new CalibrationStateSnapshot(
+                            true, motorId, step, CalibrationPhase.Running, tracker.LastProgress, null, stepIdx, steps.Count,
+                            new($"Step {stepIdx}/{steps.Count}: {stepLabel.English} ({tracker.LastProgress}%)", $"步骤 {stepIdx}/{steps.Count}：{stepLabel.Chinese} ({tracker.LastProgress}%)")));
+                        continue;
+                    }
+
+                    if (outcome == CalibrationStepOutcome.Completed)
+                    {
+                        SetCalibrationState(new CalibrationStateSnapshot(
+                            true, motorId, step, CalibrationPhase.Running, 100, null, stepIdx, steps.Count,
+                            new($"Step {stepIdx}/{steps.Count}: {stepLabel.English} done", $"步骤 {stepIdx}/{steps.Count}：{stepLabel.Chinese} 完成")));
+                        break;
+                    }
+
+                    try { await StopMotorAsync(motorId, CancellationToken.None).ConfigureAwait(false); } catch { }
+
+                    if (outcome == CalibrationStepOutcome.Faulted)
+                    {
+                        var fc = tracker.LastFaultCode ?? (byte)MotorError.Drv;
+                        var faultDesc = MotorErrorInfo.Describe(fc);
+                        var faultState = new CalibrationStateSnapshot(
+                            false, motorId, step, CalibrationPhase.Faulted, tracker.LastProgress, fc, stepIdx, steps.Count,
+                            new($"Calibration faulted at {stepLabel.English}: {faultDesc.English}", $"校准在 {stepLabel.Chinese} 阶段故障：{faultDesc.Chinese}"));
+                        SetCalibrationState(faultState);
+                        throw new LocalizedPluginException(faultState.Message.English, faultState.Message.Chinese ?? faultState.Message.English);
+                    }
+
+                    var timeoutState = new CalibrationStateSnapshot(
+                        false, motorId, step, CalibrationPhase.TimedOut, tracker.LastProgress, null, stepIdx, steps.Count,
+                        new($"Calibration timed out at {stepLabel.English} (Motor #{motorId}).", $"电机 #{motorId} 校准在 {stepLabel.Chinese} 阶段超时。"));
+                    SetCalibrationState(timeoutState);
+                    throw new LocalizedPluginException(timeoutState.Message.English, timeoutState.Message.Chinese ?? timeoutState.Message.English);
+                }
+
+                if (i + 1 < steps.Count)
+                    await Task.Delay(250, calToken).ConfigureAwait(false);
+            }
+
+            if (saveToFlash)
+            {
+                SetCalibrationState(new CalibrationStateSnapshot(
+                    true, motorId, null, CalibrationPhase.Saving, 100, null, steps.Count, steps.Count,
+                    new($"Saving calibration to Flash (Motor #{motorId})...", $"正在保存校准结果到 Flash（电机 #{motorId}）...")));
+                var saved = await RunSystemActionAsync(motorId, MotorModeSystem.ConfigWrite, 0, 0, MotorQuery.FaultPosVelTqe, calToken).ConfigureAwait(false);
+                if (!saved)
+                {
+                    var failSave = new CalibrationStateSnapshot(
+                        false, motorId, null, CalibrationPhase.Faulted, 100, null, steps.Count, steps.Count,
+                        new($"Calibration finished, but Flash save was rejected by Motor #{motorId}.", $"校准已完成，但电机 #{motorId} 拒绝了保存 Flash 指令。"));
+                    SetCalibrationState(failSave);
+                    throw new LocalizedPluginException(failSave.Message.English, failSave.Message.Chinese ?? failSave.Message.English);
+                }
+            }
+
+            var doneState = new CalibrationStateSnapshot(
+                false, motorId, null, CalibrationPhase.Completed, 100, null, steps.Count, steps.Count,
+                saveToFlash
+                    ? new($"Calibration completed & saved to Flash (Motor #{motorId}).", $"电机 #{motorId} 校准完成并已保存到 Flash。")
+                    : new($"Calibration step completed (Motor #{motorId}). Remember to Save to Flash.", $"电机 #{motorId} 校准步骤完成（请记得点击「保存到 Flash」）。"));
+            SetCalibrationState(doneState);
+            return doneState;
+        }
+        catch (OperationCanceledException)
+        {
+            try { await StopMotorAsync(motorId, CancellationToken.None).ConfigureAwait(false); } catch { }
+            var cancelled = new CalibrationStateSnapshot(
+                false, motorId, null, CalibrationPhase.Cancelled, 0, null, 0, steps.Count,
+                new($"Calibration cancelled for Motor #{motorId} (STOP sent).", $"已取消电机 #{motorId} 的校准并发送停止指令。"));
+            SetCalibrationState(cancelled);
+            return cancelled;
+        }
+        catch (Exception ex)
+        {
+            if (IsCalibrating)
+            {
+                SetCalibrationState(new CalibrationStateSnapshot(
+                    false, motorId, null, CalibrationPhase.Faulted, 0, null, 0, steps.Count,
+                    PluginText.FromException(ex)));
+            }
+            throw;
+        }
+        finally
+        {
+            lock (_calLock)
+            {
+                if (ReferenceEquals(_calCts, localCts))
+                    _calCts = null;
+            }
+            linkedCts.Dispose();
+            localCts.Dispose();
+        }
     }
 
     public async Task<OfflineDecodePage> DecodeOfflineRecordingAsync(string path, int page, int pageSize, CancellationToken ct)

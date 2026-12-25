@@ -8,7 +8,7 @@
     <CopyLocalLockFileAssemblies>true</CopyLocalLockFileAssemblies>
     <AssemblyName>HighTorqueMotorPlugin</AssemblyName>
     <RootNamespace>HighTorqueMotorPlugin</RootNamespace>
-    <Version>1.1.3</Version>
+    <Version>1.1.4</Version>
     <Authors>HighTorque Plugin Contributors</Authors>
     <Description>HighTorque (高擎) CAN/CAN-FD motor debugging plugin for DmCanStudio.</Description>
   </PropertyGroup>

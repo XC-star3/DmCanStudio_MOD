@@ -398,6 +398,7 @@ public sealed class HighTorqueMotorExtension : IStudioExtension, IExtensionSetti
                 _consoleCmdText, _trendGroup, _trendWindowText, false,
                 [], [], false, false, [], [], [], new HashSet<string>(), true, 0,
                 null, "1", 0, 0, 0, false, false, "N/A", emptyChart, _notice);
+                // Calibration defaults to null
         }
 
         var motors = bus.GetMotorSnapshots();
@@ -446,7 +447,8 @@ public sealed class HighTorqueMotorExtension : IStudioExtension, IExtensionSetti
                 bus.IsPolling, bus.IsPeriodicControlActive,
                 bus.ActiveEndpointLabel,
                 chart,
-                _notice);
+                _notice,
+                bus.CalibrationState);
         }
     }
 
@@ -595,12 +597,19 @@ public sealed class HighTorqueMotorExtension : IStudioExtension, IExtensionSetti
                 }
 
                 case "remove_motor":
-                    bus.RemoveMotor(_selectedMotorId);
+                {
+                    var targetId = ResolveTargetMotorId(fields);
+                    bus.RemoveMotor(targetId);
                     var next = bus.GetMotorSnapshots().FirstOrDefault()?.MotorId ?? (byte)1;
-                    lock (_stateLock) { _selectedMotorId = next; _revision++; }
-                    SetNotice(new("Motor removed from list.", "已移除电机。"), isError: false);
+                    lock (_stateLock)
+                    {
+                        if (_selectedMotorId == targetId) _selectedMotorId = next;
+                        _revision++;
+                    }
+                    SetNotice(new($"Removed Motor #{targetId} from list.", $"已从列表移除电机 #{targetId}。"), isError: false);
                     RaiseProjectChanged();
                     break;
+                }
 
                 case "scan_motors":
                 {
@@ -624,19 +633,28 @@ public sealed class HighTorqueMotorExtension : IStudioExtension, IExtensionSetti
                 }
 
                 case "query_info":
-                    await bus.QueryMotorInfoAsync(_selectedMotorId, token).ConfigureAwait(false);
-                    SetNotice(new($"Queried Motor #{_selectedMotorId} info.", $"已查询电机 #{_selectedMotorId} 信息。"), isError: false);
+                {
+                    var targetId = ResolveTargetMotorId(fields);
+                    await bus.QueryMotorInfoAsync(targetId, token).ConfigureAwait(false);
+                    SetNotice(new($"Queried Motor #{targetId} info.", $"已查询电机 #{targetId} 信息。"), isError: false);
                     break;
+                }
 
                 case "motor_stop":
-                    await bus.StopMotorAsync(_selectedMotorId, token).ConfigureAwait(false);
-                    SetNotice(new($"Sent STOP to Motor #{_selectedMotorId}.", $"已向电机 #{_selectedMotorId} 发送停止指令。"), isError: false);
+                {
+                    var targetId = ResolveTargetMotorId(fields);
+                    await bus.StopMotorAsync(targetId, token).ConfigureAwait(false);
+                    SetNotice(new($"Sent STOP to Motor #{targetId}.", $"已向电机 #{targetId} 发送停止指令。"), isError: false);
                     break;
+                }
 
                 case "motor_brake":
-                    await bus.BrakeMotorAsync(_selectedMotorId, token).ConfigureAwait(false);
-                    SetNotice(new($"Sent BRAKE to Motor #{_selectedMotorId}.", $"已向电机 #{_selectedMotorId} 发送刹车指令。"), isError: false);
+                {
+                    var targetId = ResolveTargetMotorId(fields);
+                    await bus.BrakeMotorAsync(targetId, token).ConfigureAwait(false);
+                    SetNotice(new($"Sent BRAKE to Motor #{targetId}.", $"已向电机 #{targetId} 发送刹车指令。"), isError: false);
                     break;
+                }
 
                 case "estop_all":
                     await bus.EmergencyStopAllAsync(token).ConfigureAwait(false);
@@ -649,6 +667,30 @@ public sealed class HighTorqueMotorExtension : IStudioExtension, IExtensionSetti
                     var modeLabel = MotorErrorInfo.DescribeMode((byte)req.Mode);
                     await bus.SendControlOnceAsync(req, token).ConfigureAwait(false);
                     SetNotice(new($"Sent {modeLabel.English} to Motor #{req.MotorId}.", $"已发送 {modeLabel.Chinese} 到电机 #{req.MotorId}。"), isError: false);
+                    break;
+                }
+
+                case "read_current_pos":
+                {
+                    var targetId = ResolveTargetMotorId(fields);
+                    var posTurns = await bus.QueryPositionTurnsAsync(targetId, 400, token).ConfigureAwait(false);
+                    if (!posTurns.HasValue)
+                        throw new LocalizedPluginException(
+                            $"No position telemetry received from Motor #{targetId}.",
+                            $"尚未收到电机 #{targetId} 的位置反馈，请确认电机在线。");
+                    HighTorqueUnit curUnit;
+                    lock (_stateLock) curUnit = _unit;
+                    var converted = HighTorqueConverter.FromTurns(posTurns.Value, curUnit);
+                    var text = converted.ToString("F4", CultureInfo.InvariantCulture);
+                    var unitLabel = HighTorqueConverter.PositionUnitLabel(curUnit);
+                    lock (_stateLock)
+                    {
+                        _posText = text;
+                        _revision++;
+                    }
+                    SetNotice(
+                        new($"Filled Pos from Motor #{targetId}: {text} {unitLabel}.", $"已读取电机 #{targetId} 当前位置：{text} {unitLabel}。"),
+                        isError: false);
                     break;
                 }
 
@@ -686,22 +728,27 @@ public sealed class HighTorqueMotorExtension : IStudioExtension, IExtensionSetti
 
                 case "sys_pos_reset":
                 {
-                    var ok = await bus.RunSystemActionAsync(_selectedMotorId, MotorModeSystem.PosReset, 0, 0, _queryType, token).ConfigureAwait(false);
+                    var targetId = ResolveTargetMotorId(fields);
+                    var ok = await bus.RunSystemActionAsync(targetId, MotorModeSystem.PosReset, 0, 0, _queryType, token).ConfigureAwait(false);
                     SetNotice(ok ? new("Zero position reset OK.", "重设零点成功。") : new("Zero position reset rejected.", "重设零点被电机拒绝。"), !ok);
                     break;
                 }
 
                 case "sys_config_write":
                 {
-                    var ok = await bus.RunSystemActionAsync(_selectedMotorId, MotorModeSystem.ConfigWrite, 0, 0, _queryType, token).ConfigureAwait(false);
+                    var targetId = ResolveTargetMotorId(fields);
+                    var ok = await bus.RunSystemActionAsync(targetId, MotorModeSystem.ConfigWrite, 0, 0, _queryType, token).ConfigureAwait(false);
                     SetNotice(ok ? new("Config saved to Flash.", "配置已保存到 Flash。") : new("Config save rejected.", "保存配置被电机拒绝。"), !ok);
                     break;
                 }
 
                 case "sys_reset":
-                    await bus.RunSystemActionAsync(_selectedMotorId, MotorModeSystem.Reset, 0, 0, _queryType, token).ConfigureAwait(false);
-                    SetNotice(new($"Soft reset sent to Motor #{_selectedMotorId}.", $"已向电机 #{_selectedMotorId} 发送软重启。"), isError: false);
+                {
+                    var targetId = ResolveTargetMotorId(fields);
+                    await bus.RunSystemActionAsync(targetId, MotorModeSystem.Reset, 0, 0, _queryType, token).ConfigureAwait(false);
+                    SetNotice(new($"Soft reset sent to Motor #{targetId}.", $"已向电机 #{targetId} 发送软重启。"), isError: false);
                     break;
+                }
 
                 case "sys_id_set":
                 {
@@ -724,24 +771,49 @@ public sealed class HighTorqueMotorExtension : IStudioExtension, IExtensionSetti
                     break;
                 }
 
-                case "cal_enc_in":
-                    await bus.StartCalibrationModeAsync(_selectedMotorId, MotorMode.MeasEncIn, token).ConfigureAwait(false);
-                    SetNotice(new("Started input encoder calibration.", "已启动输入端编码器校准。"), isError: false);
+                case "cal_full":
+                {
+                    var targetId = ResolveTargetMotorId(fields);
+                    var res = await bus.RunCalibrationSequenceAsync(targetId, CalibrationStepTracker.FullCalibrationSequence, saveToFlash: true, token).ConfigureAwait(false);
+                    SetNotice(res.Message, isError: res.Phase is CalibrationPhase.Faulted or CalibrationPhase.TimedOut);
                     break;
+                }
+
+                case "cal_enc_in":
+                {
+                    var targetId = ResolveTargetMotorId(fields);
+                    var res = await bus.RunCalibrationSequenceAsync(targetId, [MotorMode.MeasEncIn], saveToFlash: false, token).ConfigureAwait(false);
+                    SetNotice(res.Message, isError: res.Phase is CalibrationPhase.Faulted or CalibrationPhase.TimedOut);
+                    break;
+                }
 
                 case "cal_res":
-                    await bus.StartCalibrationModeAsync(_selectedMotorId, MotorMode.MeasRes, token).ConfigureAwait(false);
-                    SetNotice(new("Started resistance measurement.", "已启动绕线电阻测量。"), isError: false);
+                {
+                    var targetId = ResolveTargetMotorId(fields);
+                    var res = await bus.RunCalibrationSequenceAsync(targetId, [MotorMode.MeasRes], saveToFlash: false, token).ConfigureAwait(false);
+                    SetNotice(res.Message, isError: res.Phase is CalibrationPhase.Faulted or CalibrationPhase.TimedOut);
                     break;
+                }
 
                 case "cal_ind":
-                    await bus.StartCalibrationModeAsync(_selectedMotorId, MotorMode.MeasInd, token).ConfigureAwait(false);
-                    SetNotice(new("Started inductance measurement.", "已启动绕线电感测量。"), isError: false);
+                {
+                    var targetId = ResolveTargetMotorId(fields);
+                    var res = await bus.RunCalibrationSequenceAsync(targetId, [MotorMode.MeasInd], saveToFlash: false, token).ConfigureAwait(false);
+                    SetNotice(res.Message, isError: res.Phase is CalibrationPhase.Faulted or CalibrationPhase.TimedOut);
                     break;
+                }
 
                 case "cal_kv":
-                    await bus.StartCalibrationModeAsync(_selectedMotorId, MotorMode.MeasKv, token).ConfigureAwait(false);
-                    SetNotice(new("Started KV measurement.", "已启动 KV 测量。"), isError: false);
+                {
+                    var targetId = ResolveTargetMotorId(fields);
+                    var res = await bus.RunCalibrationSequenceAsync(targetId, [MotorMode.MeasKv], saveToFlash: false, token).ConfigureAwait(false);
+                    SetNotice(res.Message, isError: res.Phase is CalibrationPhase.Faulted or CalibrationPhase.TimedOut);
+                    break;
+                }
+
+                case "cal_cancel":
+                    bus.CancelCalibration();
+                    SetNotice(new("Cancelling calibration and sending STOP...", "正在取消校准并发送停止指令..."), isError: false);
                     break;
 
                 case "conf_load":
@@ -790,6 +862,10 @@ public sealed class HighTorqueMotorExtension : IStudioExtension, IExtensionSetti
                     if (!fields.TryGetValue("path", out var savePath) || string.IsNullOrWhiteSpace(savePath))
                         break;
                     var snap = bus.GetMotorSnapshot(_selectedMotorId);
+                    if (snap?.ConfigTree is null && snap?.TelemetryTree is null)
+                        throw new LocalizedPluginException(
+                            "Load the config or telemetry tree before exporting JSON.",
+                            "请先加载配置树或状态树，再导出 JSON。");
                     var json = MotorTreeNode.ExportJson(snap?.ConfigTree, snap?.TelemetryTree);
                     await File.WriteAllTextAsync(savePath, json, Encoding.UTF8, token).ConfigureAwait(false);
                     SetNotice(new($"Exported JSON to {savePath}.", $"已导出 JSON 到 {savePath}。"), isError: false);
@@ -1058,7 +1134,15 @@ public sealed class HighTorqueMotorExtension : IStudioExtension, IExtensionSetti
                     else if (parsed.Kind == ConsoleCommandKind.ToolsStop)
                         await bus.StopMotorAsync(mid, token).ConfigureAwait(false);
                     else if (parsed.Kind == ConsoleCommandKind.ToolsCali)
-                        await bus.StartCalibrationModeAsync(mid, MotorMode.MeasEncIn, token).ConfigureAwait(false);
+                    {
+                        var steps = parsed.SkipBaseCheck
+                            ? new[] { MotorMode.MeasEncIn }
+                            : CalibrationStepTracker.FullCalibrationSequence;
+                        var calRes = await bus.RunCalibrationSequenceAsync(mid, steps, saveToFlash: true, token).ConfigureAwait(false);
+                        var isErr = calRes.Phase is CalibrationPhase.Faulted or CalibrationPhase.TimedOut;
+                        AppendLog(ts, $"#{mid}", input, PluginText.Resolve(calRes.Message, _language), isErr);
+                        continue;
+                    }
 
                     AppendLog(ts, $"#{mid}", input, "OK", false);
                 }
@@ -1145,6 +1229,17 @@ public sealed class HighTorqueMotorExtension : IStudioExtension, IExtensionSetti
         ParseFloatSafe(_kpText, 0),
         ParseFloatSafe(_kdText, 0),
         _unit);
+
+    private byte ResolveTargetMotorId(IReadOnlyDictionary<string, string> fields)
+    {
+        if (fields.TryGetValue("motor_id", out var raw)
+            && byte.TryParse(raw.Trim(), out var parsed)
+            && parsed is >= HighTorqueProtocol.MotorIdMin and <= HighTorqueProtocol.MotorIdMax)
+        {
+            return parsed;
+        }
+        return _selectedMotorId;
+    }
 
     private void OnMotorDiscovered(byte motorId) => BumpRevision();
 

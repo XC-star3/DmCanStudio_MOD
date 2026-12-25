@@ -758,6 +758,88 @@ await TestAsync("Bilingual language switching, settings, and localized error not
     await ext.StopAsync(CancellationToken.None);
 });
 
+// 17. CalibrationStepTracker state machine transitions
+Test("CalibrationStepTracker deterministic transitions", () =>
+{
+    // Normal progression: Pending -> Running(25%) -> Running(80%) -> Completed on Stop
+    var t1 = new CalibrationStepTracker(MotorMode.MeasEncIn, TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(30));
+    Assert(t1.Observe((byte)MotorMode.Stop, 0, 0, TimeSpan.FromMilliseconds(200)) == CalibrationStepOutcome.Pending, "Pending before entering target mode");
+    Assert(t1.Observe((byte)MotorMode.MeasEncIn, 0, 25, TimeSpan.FromSeconds(1)) == CalibrationStepOutcome.Running, "Running at 25%");
+    Assert(t1.HasEnteredTargetMode && t1.LastProgress == 25, "Progress tracked");
+    Assert(t1.Observe((byte)MotorMode.MeasEncIn, 0, 80, TimeSpan.FromSeconds(3)) == CalibrationStepOutcome.Running, "Running at 80%");
+    Assert(t1.Observe((byte)MotorMode.Stop, 0, 0, TimeSpan.FromSeconds(4)) == CalibrationStepOutcome.Completed, "Completed when returning to Stop");
+    Assert(t1.LastProgress == 100, "Progress clamped to 100 on completion");
+
+    // Fault detection
+    var t2 = new CalibrationStepTracker(MotorMode.MeasRes, TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(30));
+    Assert(t2.Observe((byte)MotorMode.MeasRes, (byte)MotorError.EncCaliIn, 10, TimeSpan.FromSeconds(1)) == CalibrationStepOutcome.Faulted, "Fault code triggers Faulted");
+    Assert(t2.LastFaultCode == (byte)MotorError.EncCaliIn, "Fault code recorded");
+
+    // Enter timeout
+    var t3 = new CalibrationStepTracker(MotorMode.MeasInd, TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(30));
+    Assert(t3.Observe((byte)MotorMode.Stop, 0, 0, TimeSpan.FromSeconds(2.5)) == CalibrationStepOutcome.TimedOut, "Enter timeout triggers TimedOut");
+
+    // Total timeout after entering
+    var t4 = new CalibrationStepTracker(MotorMode.MeasKv, TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(5));
+    Assert(t4.Observe((byte)MotorMode.MeasKv, 0, 50, TimeSpan.FromSeconds(1)) == CalibrationStepOutcome.Running, "Entered MeasKv");
+    Assert(t4.Observe((byte)MotorMode.MeasKv, 0, 50, TimeSpan.FromSeconds(5.5)) == CalibrationStepOutcome.TimedOut, "Total timeout triggers TimedOut");
+});
+
+// 18. End-to-end read_current_pos, motor_id targeting, and closed-loop calibration sequence
+await TestAsync("v1.1.4 read_current_pos, motor_id context action, and closed-loop calibration", async () =>
+{
+    var fake = new FakeExtensionContext();
+    var ext = new HighTorqueMotorExtension();
+    await ext.StartAsync(fake, CancellationToken.None);
+
+    // Add motor #3 and verify context action with explicit motor_id targets #3 while #1 remains selected
+    await fake.RegisteredPanel!.Execute("add_motor", new Dictionary<string, string> { ["add_motor_id"] = "3" }, CancellationToken.None);
+    await fake.RegisteredPanel!.Execute("select_motor", new Dictionary<string, string> { ["motor_list"] = "1" }, CancellationToken.None);
+
+    fake.SentFrames.Clear();
+    await fake.RegisteredPanel!.Execute("motor_brake", new Dictionary<string, string> { ["motor_id"] = "3" }, CancellationToken.None);
+    Assert(fake.SentFrames.Count == 1 && (fake.SentFrames[0].Id & 0xFF) == 3 && fake.SentFrames[0].Data[0] == (byte)MotorMode.Brake, "motor_id=3 targets motor #3");
+
+    // Test read_current_pos with unit conversion (Degrees: 0.25 turns -> 90.0000 deg)
+    await fake.RegisteredPanel!.Execute("set_unit", new Dictionary<string, string> { ["unit"] = nameof(HighTorqueUnit.Degrees) }, CancellationToken.None);
+    fake.OnTx = draft =>
+    {
+        var motorId = (byte)(draft.Id & 0xFF);
+        if (draft.Data.Length >= 2 && draft.Data[0] == (byte)MotorMode.Null && draft.Data[1] == (byte)MotorQuery.FaultPosVelTqe)
+        {
+            var resp = new byte[8];
+            resp[0] = (byte)MotorQuery.FaultPosVelTqe;
+            resp[1] = 0;
+            BinaryPrimitives.WriteInt16LittleEndian(resp.AsSpan(2), 2500); // 0.25 turns
+            fake.InjectRx(((uint)HighTorqueDataType.TInt16 << 16) | ((uint)motorId << 8), resp, fd: true);
+        }
+    };
+    await fake.RegisteredPanel!.Execute("read_current_pos", new Dictionary<string, string>(), CancellationToken.None);
+    var snapPos = ext.BuildUiSnapshot();
+    Assert(snapPos.PosText == "90.0000", $"Expected PosText 90.0000 deg, got {snapPos.PosText}");
+
+    // Test closed-loop single-step calibration (cal_enc_in) with simulated ModeFaultNum replies
+    var pollCount = 0;
+    fake.OnTx = draft =>
+    {
+        var motorId = (byte)(draft.Id & 0xFF);
+        if (draft.Data.Length >= 2 && draft.Data[0] == (byte)MotorMode.Null && draft.Data[1] == (byte)MotorQuery.ModeFaultNum)
+        {
+            pollCount++;
+            byte mode = pollCount == 1 ? (byte)MotorMode.MeasEncIn : (byte)MotorMode.Stop;
+            byte prog = pollCount == 1 ? (byte)60 : (byte)100;
+            fake.InjectRx(((uint)HighTorqueDataType.TInt16 << 16) | ((uint)motorId << 8), [(byte)MotorQuery.ModeFaultNum, mode, 0, prog], fd: true);
+        }
+    };
+
+    await fake.RegisteredPanel!.Execute("cal_enc_in", new Dictionary<string, string>(), CancellationToken.None);
+    var snapCal = ext.BuildUiSnapshot();
+    Assert(snapCal.Calibration is { IsRunning: false, Phase: CalibrationPhase.Completed, Progress: 100 }, "Closed-loop cal_enc_in completed");
+    Assert(pollCount >= 2, "Polled ModeFaultNum until completion");
+
+    await ext.StopAsync(CancellationToken.None);
+});
+
 Console.WriteLine($"\nSummary: {passed} passed, {failed} failed.");
 return failed == 0 ? 0 : 1;
 

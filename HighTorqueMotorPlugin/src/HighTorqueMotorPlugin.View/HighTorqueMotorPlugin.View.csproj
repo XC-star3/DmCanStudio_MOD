@@ -8,7 +8,7 @@
     <CopyLocalLockFileAssemblies>true</CopyLocalLockFileAssemblies>
     <AssemblyName>HighTorqueMotorPlugin.View</AssemblyName>
     <RootNamespace>HighTorqueMotorPlugin.View</RootNamespace>
-    <Version>1.1.3</Version>
+    <Version>1.1.4</Version>
     <Authors>HighTorque Plugin Contributors</Authors>
     <Description>Native Avalonia desktop workspace for HighTorque Motor Debug plugin in DmCanStudio.</Description>
   </PropertyGroup>

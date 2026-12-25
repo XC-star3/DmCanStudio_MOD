@@ -66,7 +66,8 @@ public sealed record UiSnapshot(
     bool IsPeriodicActive,
     string ActiveChannelLabel,
     PanelChart Chart,
-    PanelNotice? Notice);
+    PanelNotice? Notice,
+    CalibrationStateSnapshot? Calibration = null);
 
 public static class PanelBuilder
 {
@@ -250,6 +251,7 @@ public static class PanelBuilder
         var actions = new List<PanelAction>
         {
             new("send_once", new("Send Once", "单次发送")),
+            new("read_current_pos", new("Read Current Pos", "读取当前位置")),
             new("start_periodic", new("Start Periodic", "启动周期")),
             new("stop_periodic", new("Stop Periodic", "停止周期")),
             new("poll_once", new("Poll State", "单次查询")),
@@ -312,10 +314,12 @@ public static class PanelBuilder
             new("sys_reset", new("Soft Reset", "软重启")),
             new("sys_id_set", new("Change ID", "修改 ID")),
             new("sys_timed_return", new("Set Timed Return", "设置周期上报")),
-            new("cal_enc_in", new("Calib Enc In", "输入编码器校准")),
-            new("cal_res", new("Meas R", "测电阻")),
-            new("cal_ind", new("Meas L", "测电感")),
-            new("cal_kv", new("Meas KV", "测 KV")),
+            new("cal_full", new("Full Calibration (R+L+Enc+Save)", "一键完整校准(电阻+电感+编码器+保存)"), Enabled: s.Calibration?.IsRunning != true),
+            new("cal_enc_in", new("Calib Enc In", "输入编码器校准"), Enabled: s.Calibration?.IsRunning != true),
+            new("cal_res", new("Meas R", "测电阻"), Enabled: s.Calibration?.IsRunning != true),
+            new("cal_ind", new("Meas L", "测电感"), Enabled: s.Calibration?.IsRunning != true),
+            new("cal_kv", new("Meas KV", "测 KV"), Enabled: s.Calibration?.IsRunning != true),
+            new("cal_cancel", new("Cancel Calib", "取消校准"), Enabled: s.Calibration?.IsRunning == true),
             new("conf_load", new("Load conf Tree", "加载配置树")),
             new("conf_refresh", new("Refresh conf", "刷新配置值")),
             new("conf_write_node", new("Write Parameter", "写入参数")),
