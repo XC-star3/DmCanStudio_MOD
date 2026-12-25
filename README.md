@@ -1,4 +1,4 @@
-# DMCanStudio_MOD
+# DmCanStudio_MOD
 
 本仓库用于集中存放和维护面向 **DmCanStudio**（达妙科技 CAN / CAN FD 设备调试软件）的各类第三方扩展插件（`.dmplug` MOD）。
 
