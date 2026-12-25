@@ -1,0 +1,23 @@
+# Build outputs
+bin/
+obj/
+dist/
+.dotnet-home/
+
+# IDE & OS
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+*.swp
+.DS_Store
+Thumbs.db
+
+# Official DmCanStudio SDK contracts (obtain from DmCanStudio official package)
+DmCanStudio.Contracts.*/
+*.nupkg
+
+# Local scratch / logs
+*.log
+*.tmp

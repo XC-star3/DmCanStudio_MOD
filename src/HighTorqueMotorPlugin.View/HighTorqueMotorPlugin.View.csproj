@@ -1,0 +1,29 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <CopyLocalLockFileAssemblies>true</CopyLocalLockFileAssemblies>
+    <AssemblyName>HighTorqueMotorPlugin.View</AssemblyName>
+    <RootNamespace>HighTorqueMotorPlugin.View</RootNamespace>
+    <Version>1.1.3</Version>
+    <Authors>HighTorque Plugin Contributors</Authors>
+    <Description>Native Avalonia desktop workspace for HighTorque Motor Debug plugin in DmCanStudio.</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\HighTorqueMotorPlugin\HighTorqueMotorPlugin.csproj">
+      <Private>false</Private>
+      <ExcludeAssets>runtime</ExcludeAssets>
+    </ProjectReference>
+    <Reference Include="DmCanStudio.Contracts">
+      <HintPath>$(DmCanStudioContractsDll)</HintPath>
+      <Private>false</Private>
+      <ExcludeAssets>runtime</ExcludeAssets>
+    </Reference>
+    <PackageReference Include="Avalonia" Version="12.1.5" ExcludeAssets="runtime" />
+  </ItemGroup>
+
+</Project>
